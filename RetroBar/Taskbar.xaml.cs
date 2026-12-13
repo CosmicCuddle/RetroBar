@@ -395,6 +395,7 @@ namespace RetroBar
             {
                 // Re-create RetroBar windows based on new screen setup
                 windowManager.NotifyDisplayChange(reason);
+            ShellLogger.Debug($"Fullscreen display change: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             }
             else
             {
@@ -444,12 +445,14 @@ namespace RetroBar
         protected override void OnFullScreenEnter(FullScreenApp app)
         {
             base.OnFullScreenEnter(app);
+            ShellLogger.Debug($"Fullscreen enter: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             StartButton?.UpdateFloatingStartTopmost(false);
         }
 
         protected override void OnFullScreenLeave()
         {
             base.OnFullScreenLeave();
+            ShellLogger.Debug($"Fullscreen leave: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             StartButton?.UpdateFloatingStartTopmost(true);
         }
         #endregion
