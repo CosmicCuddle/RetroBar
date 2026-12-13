@@ -489,6 +489,13 @@ namespace RetroBar.Utilities
             set => Set(ref _allowBlurBehind, value);
         }
         
+        private bool _enhancedFullscreenDetection = true;
+        public bool EnhancedFullscreenDetection
+        {
+            get => _enhancedFullscreenDetection;
+            set => Set(ref _enhancedFullscreenDetection, value);
+        }
+
         private bool _allowAlternateMaximizedAppearance = true;
         public bool AllowAlternateMaximizedAppearance
         {
