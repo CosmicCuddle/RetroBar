@@ -9,6 +9,7 @@ using RetroBar.Utilities;
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -54,6 +55,10 @@ namespace RetroBar
         private readonly StartMenuMonitor _startMenuMonitor;
         private readonly Updater _updater;
         private bool _fullScreenSuppressed;
+        private DispatcherTimer _fullscreenRecoveryTimer;
+        private IntPtr _fallbackFullscreenWindow;
+        private bool _fallbackLowered;
+        private bool _fullscreenStartMenuVisible;
         private int _openMenus;
         
         public WindowManager windowManager;
@@ -146,7 +151,17 @@ namespace RetroBar
 
         private void StartMenuMonitor_StartMenuVisibilityChanged(object sender, StartMenuMonitor.StartMenuMonitorEventArgs e)
         {
-            if (!HasFullScreenApp() || !e.Visible)
+            _fullscreenStartMenuVisible = e.Visible;
+            if (!e.Visible)
+            {
+                return;
+            }
+            if (_fallbackLowered)
+            {
+                _fallbackLowered = false;
+                OnFullScreenLeave();
+            }
+            if (!HasFullScreenApp())
             {
                 return;
             }
@@ -339,6 +354,12 @@ namespace RetroBar
             SetLayoutRounding();
             SetBlur(AllowsBlur());
             UpdateTrayPosition();
+            _fullscreenRecoveryTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(750)
+            };
+            _fullscreenRecoveryTimer.Tick += FullscreenRecoveryTick;
+            _fullscreenRecoveryTimer.Start();
         }
             
         protected override IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -373,6 +394,12 @@ namespace RetroBar
 
             if (AllowClose)
             {
+                if (_fullscreenRecoveryTimer != null)
+                {
+                    _fullscreenRecoveryTimer.Stop();
+                    _fullscreenRecoveryTimer.Tick -= FullscreenRecoveryTick;
+                    _fullscreenRecoveryTimer = null;
+                }
                 QuickLaunchToolbar.Visibility = Visibility.Collapsed;
 
                 Settings.Instance.PropertyChanged -= Settings_PropertyChanged;
@@ -395,7 +422,7 @@ namespace RetroBar
             {
                 // Re-create RetroBar windows based on new screen setup
                 windowManager.NotifyDisplayChange(reason);
-            ShellLogger.Debug($"Fullscreen display change: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
+                ShellLogger.Debug($"Fullscreen display change: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             }
             else
             {
@@ -445,6 +472,7 @@ namespace RetroBar
         protected override void OnFullScreenEnter(FullScreenApp app)
         {
             base.OnFullScreenEnter(app);
+            if (!Topmost) _fallbackLowered = false;
             ShellLogger.Debug($"Fullscreen enter: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             StartButton?.UpdateFloatingStartTopmost(false);
         }
@@ -658,6 +686,134 @@ namespace RetroBar
 
             StartButton.Visibility = Visibility.Visible;
         }
+
+        // Fallback for legacy games whose frame misses the exact monitor edges.
+        // Use physical window coordinates and remember only a previously active candidate.
+        private void FullscreenRecoveryTick(object sender, EventArgs e)
+        {
+            if (!Settings.Instance.EnhancedFullscreenDetection)
+            {
+                _fallbackFullscreenWindow = IntPtr.Zero;
+                RestoreFallbackTaskbar();
+                return;
+            }
+
+            if (_fullscreenStartMenuVisible || _startMenuOpen || _openMenus > 0)
+                return;
+
+            IntPtr foreground = RecoveryGetForegroundWindow();
+            if (foreground == IntPtr.Zero)
+                return;
+
+            if (RecoveryMonitorFromWindow(foreground, 2) == Screen.HMonitor)
+            {
+                _fallbackFullscreenWindow = IsRecoveryFullscreen(foreground)
+                    ? foreground : IntPtr.Zero;
+            }
+            else if (!IsRecoveryFullscreen(_fallbackFullscreenWindow))
+            {
+                _fallbackFullscreenWindow = IntPtr.Zero;
+            }
+
+            if (_fallbackFullscreenWindow == IntPtr.Zero)
+            {
+                RestoreFallbackTaskbar();
+                return;
+            }
+
+            if (Topmost)
+            {
+                _fallbackLowered = true;
+                Topmost = false;
+                WindowHelper.ShowWindowBottomMost(Handle);
+                StartButton?.UpdateFloatingStartTopmost(false);
+                ShellLogger.Debug($"Fullscreen fallback lowered taskbar on {Screen.DeviceName}");
+            }
+        }
+
+        private void RestoreFallbackTaskbar()
+        {
+            if (!_fallbackLowered) return;
+            _fallbackLowered = false;
+            if (!HasFullScreenApp() && !Topmost)
+                OnFullScreenLeave();
+        }
+
+        private bool IsRecoveryFullscreen(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || hwnd == Handle ||
+                !RecoveryIsWindowVisible(hwnd) || RecoveryIsIconic(hwnd) ||
+                RecoveryIsZoomed(hwnd) || RecoveryMonitorFromWindow(hwnd, 2) != Screen.HMonitor)
+                return false;
+
+            // Exclude our own windows, the desktop, and ordinary framed applications.
+            RecoveryGetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == (uint)Environment.ProcessId || hwnd == RecoveryGetShellWindow())
+                return false;
+            const int WS_CAPTION = 0x00C00000;
+            const int WS_CHILD = 0x40000000;
+            int style = RecoveryGetWindowLong(hwnd, -16);
+            if ((style & WS_CAPTION) != 0 || (style & WS_CHILD) != 0)
+                return false;
+
+            // DWM reports windows on other virtual desktops as cloaked.
+            try
+            {
+                if (RecoveryDwmGetWindowAttribute(hwnd, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                    return false;
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+
+            if (!RecoveryGetWindowRect(hwnd, out RecoveryRect rect))
+                return false;
+            var info = new RecoveryMonitorInfo { Size = Marshal.SizeOf<RecoveryMonitorInfo>() };
+            if (!RecoveryGetMonitorInfo(Screen.HMonitor, ref info))
+                return false;
+
+            const int tolerance = 4;
+            return Math.Abs((long)rect.Left - info.Monitor.Left) <= tolerance &&
+                   Math.Abs((long)rect.Top - info.Monitor.Top) <= tolerance &&
+                   Math.Abs((long)rect.Right - info.Monitor.Right) <= tolerance &&
+                   Math.Abs((long)rect.Bottom - info.Monitor.Bottom) <= tolerance;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RecoveryRect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RecoveryMonitorInfo
+        {
+            public int Size;
+            public RecoveryRect Monitor, Work;
+            public uint Flags;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "GetForegroundWindow")]
+        private static extern IntPtr RecoveryGetForegroundWindow();
+        [DllImport("user32.dll", EntryPoint = "GetShellWindow")]
+        private static extern IntPtr RecoveryGetShellWindow();
+        [DllImport("user32.dll", EntryPoint = "MonitorFromWindow")]
+        private static extern IntPtr RecoveryMonitorFromWindow(IntPtr hwnd, uint flags);
+        [DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
+        private static extern bool RecoveryIsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll", EntryPoint = "IsIconic")]
+        private static extern bool RecoveryIsIconic(IntPtr hwnd);
+        [DllImport("user32.dll", EntryPoint = "IsZoomed")]
+        private static extern bool RecoveryIsZoomed(IntPtr hwnd);
+        [DllImport("user32.dll", EntryPoint = "GetWindowRect")]
+        private static extern bool RecoveryGetWindowRect(IntPtr hwnd, out RecoveryRect rect);
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+        private static extern bool RecoveryGetMonitorInfo(IntPtr monitor, ref RecoveryMonitorInfo info);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern int RecoveryGetWindowLong(IntPtr hwnd, int index);
+        [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")]
+        private static extern uint RecoveryGetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int RecoveryDwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
 
         private bool HasFullScreenApp()
         {
