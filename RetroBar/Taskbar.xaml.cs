@@ -58,6 +58,8 @@ namespace RetroBar
         private bool _fullScreenSuppressed;
         private DispatcherTimer _fullscreenRecoveryTimer;
         private IntPtr _fallbackFullscreenWindow;
+        private IntPtr _lastNativeFullscreenWindow;
+        private string _lastRecoveryDiagnostic;
         private bool _fallbackLowered;
         private bool _fullscreenStartMenuVisible;
         private int _openMenus;
@@ -473,13 +475,35 @@ namespace RetroBar
         protected override void OnFullScreenEnter(FullScreenApp app)
         {
             base.OnFullScreenEnter(app);
-            if (!Topmost) _fallbackLowered = false;
+            if (!Topmost)
+            {
+                _fallbackLowered = false;
+                _lastNativeFullscreenWindow = app.hWnd;
+                _fallbackFullscreenWindow = app.hWnd;
+            }
             ShellLogger.Debug($"Fullscreen enter: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             StartButton?.UpdateFloatingStartTopmost(false);
         }
 
         protected override void OnFullScreenLeave()
         {
+            if (Settings.Instance.EnhancedFullscreenDetection &&
+                !_fullscreenStartMenuVisible && !_startMenuOpen && _openMenus == 0 &&
+                !_fullScreenSuppressed && _lastNativeFullscreenWindow != IntPtr.Zero)
+            {
+                IntPtr foreground = RecoveryGetForegroundWindow();
+                if ((foreground == _lastNativeFullscreenWindow ||
+                     (foreground != IntPtr.Zero && RecoveryMonitorFromWindow(foreground, 2) != Screen.HMonitor)) &&
+                    IsRecoveryFullscreen(_lastNativeFullscreenWindow))
+                {
+                    _fallbackFullscreenWindow = _lastNativeFullscreenWindow;
+                    _fallbackLowered = true;
+                    ShellLogger.Debug($"Fullscreen recovery retained native window {_lastNativeFullscreenWindow} on {Screen.DeviceName}");
+                    return;
+                }
+            }
+
+            _lastNativeFullscreenWindow = IntPtr.Zero;
             base.OnFullScreenLeave();
             ShellLogger.Debug($"Fullscreen leave: monitor={Screen.DeviceName}, topmost={Topmost}, suppressed={_fullScreenSuppressed}");
             StartButton?.UpdateFloatingStartTopmost(true);
@@ -695,6 +719,7 @@ namespace RetroBar
             if (!Settings.Instance.EnhancedFullscreenDetection)
             {
                 _fallbackFullscreenWindow = IntPtr.Zero;
+                _lastNativeFullscreenWindow = IntPtr.Zero;
                 RestoreFallbackTaskbar();
                 return;
             }
@@ -718,6 +743,7 @@ namespace RetroBar
 
             if (_fallbackFullscreenWindow == IntPtr.Zero)
             {
+                _lastNativeFullscreenWindow = IntPtr.Zero;
                 RestoreFallbackTaskbar();
                 return;
             }
@@ -755,10 +781,13 @@ namespace RetroBar
 
         private bool IsRecoveryFullscreen(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero || hwnd == Handle ||
-                !RecoveryIsWindowVisible(hwnd) || RecoveryIsIconic(hwnd) ||
-                RecoveryIsZoomed(hwnd) || RecoveryMonitorFromWindow(hwnd, 2) != Screen.HMonitor)
+            if (hwnd == IntPtr.Zero || hwnd == Handle)
                 return false;
+            if (!RecoveryIsWindowVisible(hwnd) || RecoveryIsIconic(hwnd) ||
+                RecoveryMonitorFromWindow(hwnd, 2) != Screen.HMonitor)
+                return false;
+            bool nativeCandidate = hwnd == _lastNativeFullscreenWindow;
+            bool maximized = RecoveryIsZoomed(hwnd);
 
             // Exclude our own windows, the desktop, and ordinary framed applications.
             RecoveryGetWindowThreadProcessId(hwnd, out uint pid);
@@ -772,7 +801,7 @@ namespace RetroBar
             const int WS_CAPTION = 0x00C00000;
             const int WS_CHILD = 0x40000000;
             int style = RecoveryGetWindowLong(hwnd, -16);
-            if ((style & WS_CAPTION) != 0 || (style & WS_CHILD) != 0)
+            if ((style & WS_CHILD) != 0)
                 return false;
 
             // DWM reports windows on other virtual desktops as cloaked.
@@ -790,11 +819,31 @@ namespace RetroBar
             if (!RecoveryGetMonitorInfo(Screen.HMonitor, ref info))
                 return false;
 
-            const int tolerance = 4;
-            return Math.Abs((long)rect.Left - info.Monitor.Left) <= tolerance &&
+            // A previously recognized native fullscreen window may keep legacy frame
+            // style bits, even after its display-mode transition. Only relax the
+            // frame checks for that known window, never for arbitrary maximized apps.
+            int tolerance = nativeCandidate ? 12 : 4;
+            bool geometryMatches = Math.Abs((long)rect.Left - info.Monitor.Left) <= tolerance &&
                    Math.Abs((long)rect.Top - info.Monitor.Top) <= tolerance &&
                    Math.Abs((long)rect.Right - info.Monitor.Right) <= tolerance &&
                    Math.Abs((long)rect.Bottom - info.Monitor.Bottom) <= tolerance;
+            bool accepted = geometryMatches &&
+                (nativeCandidate || (!maximized && (style & WS_CAPTION) == 0));
+
+            if (Settings.Instance.DebugLogging)
+            {
+                string diagnostic = $"Fullscreen candidate: monitor={Screen.DeviceName}, hwnd={hwnd}, class={className}, " +
+                    $"native={nativeCandidate}, maximized={maximized}, style=0x{style:X8}, " +
+                    $"window={rect.Left},{rect.Top},{rect.Right},{rect.Bottom}, " +
+                    $"display={info.Monitor.Left},{info.Monitor.Top},{info.Monitor.Right},{info.Monitor.Bottom}, " +
+                    $"accepted={accepted}";
+                if (_lastRecoveryDiagnostic != diagnostic)
+                {
+                    _lastRecoveryDiagnostic = diagnostic;
+                    ShellLogger.Debug(diagnostic);
+                }
+            }
+            return accepted;
         }
 
         [StructLayout(LayoutKind.Sequential)]
