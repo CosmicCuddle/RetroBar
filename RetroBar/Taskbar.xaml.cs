@@ -125,18 +125,20 @@ namespace RetroBar
                 return;
             }
 
-            _fullScreenSuppressed = false;
-
             if (!HasFullScreenApp())
             {
+                _fullScreenSuppressed = false;
                 return;
             }
 
             for (int i = 0; i < _fullScreenHelper.FullScreenApps.Count; i++)
             {
-                if (_fullScreenHelper.FullScreenApps[i].hWnd == e.Window.Handle)
+                var app = _fullScreenHelper.FullScreenApps[i];
+                if (app.hWnd == e.Window.Handle &&
+                    (app.screen.DeviceName == Screen.DeviceName || app.screen.IsVirtualScreen))
                 {
-                    OnFullScreenEnter(_fullScreenHelper.FullScreenApps[i]);
+                    _fullScreenSuppressed = false;
+                    OnFullScreenEnter(app);
                     return;
                 }
             }
