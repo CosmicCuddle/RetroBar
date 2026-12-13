@@ -10,6 +10,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -735,8 +736,21 @@ namespace RetroBar
         {
             if (!_fallbackLowered) return;
             _fallbackLowered = false;
-            if (!HasFullScreenApp() && !Topmost)
+            if (!Topmost)
+            {
                 OnFullScreenLeave();
+                if (!_fullScreenSuppressed)
+                {
+                    foreach (var app in _fullScreenHelper.FullScreenApps)
+                    {
+                        if (app.screen.DeviceName == Screen.DeviceName || app.screen.IsVirtualScreen)
+                        {
+                            OnFullScreenEnter(app);
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         private bool IsRecoveryFullscreen(IntPtr hwnd)
@@ -750,6 +764,11 @@ namespace RetroBar
             RecoveryGetWindowThreadProcessId(hwnd, out uint pid);
             if (pid == (uint)Environment.ProcessId || hwnd == RecoveryGetShellWindow())
                 return false;
+            var className = new StringBuilder(256);
+            RecoveryGetClassName(hwnd, className, className.Capacity);
+            if (className.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+                return false;
+
             const int WS_CAPTION = 0x00C00000;
             const int WS_CHILD = 0x40000000;
             int style = RecoveryGetWindowLong(hwnd, -16);
@@ -808,6 +827,8 @@ namespace RetroBar
         private static extern bool RecoveryGetWindowRect(IntPtr hwnd, out RecoveryRect rect);
         [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
         private static extern bool RecoveryGetMonitorInfo(IntPtr monitor, ref RecoveryMonitorInfo info);
+        [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode)]
+        private static extern int RecoveryGetClassName(IntPtr hwnd, StringBuilder name, int size);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
         private static extern int RecoveryGetWindowLong(IntPtr hwnd, int index);
         [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")]
